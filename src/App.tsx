@@ -3,27 +3,16 @@ import { LogOut, Menu, X } from 'lucide-react';
 import { AssessmentView } from './components/AssessmentView';
 import { AuthGatePanel } from './components/AuthGatePanel';
 import { DashboardView } from './components/DashboardView';
-import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { HistoryView } from './components/HistoryView';
 import { SheetsInfoView } from './components/SheetsInfoView';
 import {
-  getAccessToken,
-  initGoogleAuth,
-  logoutGoogle,
-  signInWithGoogle,
-} from './services/googleAuth';
-import {
-  DEFAULT_SPREADSHEET_ID,
-  SchemaInspectionResult,
-  authenticateMemberInSheet,
-  ensureDatabaseSchema,
-  fetchAllAssessments,
-  fetchPublicMembers,
-  findOrCreateDatabaseSpreadsheet,
-  inspectDatabaseSchema,
-  registerMemberInSheet,
-  saveAssessmentToSheet,
-} from './services/sheetsDb';
+  fetchDashboardDataApi,
+  fetchHealthStatusApi,
+  loginMemberApi,
+  registerMemberApi,
+  setSessionToken,
+  submitAssessmentApi,
+} from './services/api';
 import {
   AppSection,
   AssessmentLogRecord,
@@ -32,16 +21,20 @@ import {
   SheetConnectionInfo,
 } from './types/health';
 
-const SAVED_SHEET_ID_KEY = 'digestive_health_spreadsheet_id_v2';
+const DEFAULT_SPREADSHEET_ID = '1lcyq2BRzYte5F9C3bjGh7X6OaIVXJW64M8kJrqvNF80';
 
 export default function App() {
-  const [googleEmail, setGoogleEmail] = useState<string | null>(null);
-  const [hasGoogleToken, setHasGoogleToken] = useState(false);
-  const [isConnectingGoogle, setIsConnectingGoogle] = useState(false);
-  const [googleError, setGoogleError] = useState<string | null>(null);
-  const [sheetInfo, setSheetInfo] = useState<SheetConnectionInfo | null>(null);
-  const [pendingSchemaSetup, setPendingSchemaSetup] = useState<SchemaInspectionResult | null>(null);
-  const [initializingSchema, setInitializingSchema] = useState(false);
+  const [spreadsheetId, setSpreadsheetId] = useState(DEFAULT_SPREADSHEET_ID);
+  const [syncMode, setSyncMode] = useState<'service_account' | 'apps_script' | 'local_store'>(
+    'local_store'
+  );
+  const [sheetInfo, setSheetInfo] = useState<SheetConnectionInfo>({
+    spreadsheetId: DEFAULT_SPREADSHEET_ID,
+    title: 'แบบประเมินสุขภาพระบบย่อยอาหาร (Google Sheet)',
+    url: `https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit`,
+    tabs: ['MEMBER', 'ASSESSMENT_LOG', 'QUESTIONS', 'RESULT_CRITERIA'],
+    syncMode: 'local_store',
+  });
 
   const [currentMember, setCurrentMember] = useState<PublicMember | null>(null);
   const [activeSection, setActiveSection] = useState<AppSection>('assess');
@@ -52,155 +45,43 @@ export default function App() {
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
 
-  const syncSheetData = useCallback(async (token: string, spreadsheetId: string) => {
+  useEffect(() => {
+    fetchHealthStatusApi()
+      .then((status) => {
+        setSpreadsheetId(status.spreadsheetId);
+        setSyncMode(status.syncMode);
+        setSheetInfo({
+          spreadsheetId: status.spreadsheetId,
+          title: 'แบบประเมินสุขภาพระบบย่อยอาหาร (Google Sheet)',
+          url: `https://docs.google.com/spreadsheets/d/${status.spreadsheetId}/edit`,
+          tabs: ['MEMBER', 'ASSESSMENT_LOG', 'QUESTIONS', 'RESULT_CRITERIA'],
+          syncMode: status.syncMode,
+        });
+      })
+      .catch(() => {
+        // Keep defaults if health endpoint is temporarily unreachable
+      });
+  }, []);
+
+  const syncData = useCallback(async () => {
     setDataLoading(true);
     setDataError(null);
     try {
-      const [fetchedMembers, fetchedLogs] = await Promise.all([
-        fetchPublicMembers(token, spreadsheetId),
-        fetchAllAssessments(token, spreadsheetId),
-      ]);
-      setMembers(fetchedMembers);
-      setLogs(fetchedLogs);
+      const res = await fetchDashboardDataApi();
+      setMembers(res.members);
+      setLogs(res.logs);
+      setSheetInfo(res.sheetInfo);
+      if (res.sheetInfo.syncMode) {
+        setSyncMode(res.sheetInfo.syncMode);
+      }
     } catch (err) {
       setDataError(
-        err instanceof Error ? err.message : 'ไม่สามารถโหลดข้อมูลจาก Google Sheets ได้'
+        err instanceof Error ? err.message : 'ไม่สามารถโหลดข้อมูลจากเซิร์ฟเวอร์ได้'
       );
     } finally {
       setDataLoading(false);
     }
   }, []);
-
-  useEffect(() => {
-    const unsubscribe = initGoogleAuth(
-      (user, _token) => {
-        setGoogleEmail(user.email ?? user.displayName ?? null);
-        setHasGoogleToken(true);
-      },
-      () => {
-        setGoogleEmail(null);
-        setHasGoogleToken(false);
-        setSheetInfo(null);
-        setPendingSchemaSetup(null);
-        setCurrentMember(null);
-        setMembers([]);
-        setLogs([]);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
-
-  const connectOrPromptSchema = useCallback(
-    async (accessToken: string, targetSpreadsheetId: string) => {
-      const inspection = await inspectDatabaseSchema(accessToken, targetSpreadsheetId);
-      if (
-        inspection.missingTabs.length > 0 ||
-        inspection.emptyTabsNeedingSetup.length > 0
-      ) {
-        setPendingSchemaSetup(inspection);
-        return;
-      }
-      window.localStorage.setItem(SAVED_SHEET_ID_KEY, inspection.info.spreadsheetId);
-      setSheetInfo(inspection.info);
-      await syncSheetData(accessToken, inspection.info.spreadsheetId);
-    },
-    [syncSheetData]
-  );
-
-  const handleGoogleSignIn = async () => {
-    setIsConnectingGoogle(true);
-    setGoogleError(null);
-    setPendingSchemaSetup(null);
-    try {
-      const { user, accessToken } = await signInWithGoogle();
-      setGoogleEmail(user.email ?? user.displayName ?? null);
-      setHasGoogleToken(true);
-
-      const targetId =
-        window.localStorage.getItem(SAVED_SHEET_ID_KEY) || DEFAULT_SPREADSHEET_ID;
-      await connectOrPromptSchema(accessToken, targetId);
-    } catch (err) {
-      setGoogleError(
-        err instanceof Error
-          ? err.message
-          : 'ไม่สามารถเชื่อมต่อ Google Sheet รหัส 1lcyq2BRzYte5F9C3bjGh7X6OaIVXJW64M8kJrqvNF80 ได้ กรุณาตรวจสอบสิทธิ์การเข้าถึงไฟล์'
-      );
-    } finally {
-      setIsConnectingGoogle(false);
-    }
-  };
-
-  const handleConfirmSchemaSetup = async () => {
-    if (!pendingSchemaSetup) return;
-    const token = getAccessToken();
-    if (!token) return;
-
-    setInitializingSchema(true);
-    setGoogleError(null);
-    try {
-      const info = await ensureDatabaseSchema(
-        token,
-        pendingSchemaSetup.info.spreadsheetId
-      );
-      window.localStorage.setItem(SAVED_SHEET_ID_KEY, info.spreadsheetId);
-      setSheetInfo(info);
-      setPendingSchemaSetup(null);
-      await syncSheetData(token, info.spreadsheetId);
-    } catch (err) {
-      setGoogleError(
-        err instanceof Error
-          ? err.message
-          : 'ไม่สามารถเตรียมตารางใน Google Sheet ได้ กรุณาตรวจสอบสิทธิ์ Editor ของบัญชี Google'
-      );
-      setPendingSchemaSetup(null);
-    } finally {
-      setInitializingSchema(false);
-    }
-  };
-
-  const handleCreatePersonalSheet = async () => {
-    const token = getAccessToken();
-    if (!token) return;
-    setIsConnectingGoogle(true);
-    setGoogleError(null);
-    try {
-      const info = await findOrCreateDatabaseSpreadsheet(token);
-      window.localStorage.setItem(SAVED_SHEET_ID_KEY, info.spreadsheetId);
-      setSheetInfo(info);
-      setPendingSchemaSetup(null);
-      await syncSheetData(token, info.spreadsheetId);
-    } catch (err) {
-      setGoogleError(
-        err instanceof Error ? err.message : 'ไม่สามารถสร้าง Google Sheet ใหม่ได้'
-      );
-    } finally {
-      setIsConnectingGoogle(false);
-    }
-  };
-
-  const handleConnectCustomSheet = async (spreadsheetId: string) => {
-    const token = getAccessToken();
-    if (!token) {
-      throw new Error('กรุณาเข้าสู่ระบบ Google ก่อนเชื่อมต่อไฟล์ Sheet');
-    }
-    const info = await ensureDatabaseSchema(token, spreadsheetId);
-    window.localStorage.setItem(SAVED_SHEET_ID_KEY, info.spreadsheetId);
-    setSheetInfo(info);
-    setPendingSchemaSetup(null);
-    setCurrentMember(null);
-    await syncSheetData(token, info.spreadsheetId);
-  };
-
-  const handleGoogleLogout = async () => {
-    await logoutGoogle();
-    setGoogleEmail(null);
-    setHasGoogleToken(false);
-    setSheetInfo(null);
-    setCurrentMember(null);
-    setMembers([]);
-    setLogs([]);
-    setMobileMenuOpen(false);
-  };
 
   const handleMemberRegister = async (data: {
     username: string;
@@ -209,63 +90,34 @@ export default function App() {
     gender: GenderCode;
     age: number;
   }) => {
-    const token = getAccessToken();
-    if (!token || !sheetInfo) {
-      throw new Error('กรุณาเชื่อมต่อ Google Sheets ก่อนสมัครสมาชิก');
-    }
-    const createdMember = await registerMemberInSheet(
-      token,
-      sheetInfo.spreadsheetId,
-      data
-    );
-    setMembers((prev) => [...prev, createdMember]);
-    setCurrentMember(createdMember);
+    const res = await registerMemberApi(data);
+    setCurrentMember(res.member);
     setActiveSection('assess');
-    return createdMember;
+    await syncData();
+    return res.member;
   };
 
   const handleMemberLogin = async (username: string, password: string) => {
-    const token = getAccessToken();
-    if (!token || !sheetInfo) {
-      throw new Error('กรุณาเชื่อมต่อ Google Sheets ก่อนเข้าสู่ระบบ');
-    }
-    const member = await authenticateMemberInSheet(
-      token,
-      sheetInfo.spreadsheetId,
-      username,
-      password
-    );
-    setCurrentMember(member);
+    const res = await loginMemberApi(username, password);
+    setCurrentMember(res.member);
     setActiveSection('assess');
-    await syncSheetData(token, sheetInfo.spreadsheetId);
-    return member;
+    await syncData();
+    return res.member;
   };
 
   const handleMemberLogout = () => {
+    setSessionToken(null);
     setCurrentMember(null);
+    setMembers([]);
+    setLogs([]);
     setActiveSection('assess');
     setMobileMenuOpen(false);
   };
 
   const handleSubmitAssessment = async (answers: number[]) => {
-    const token = getAccessToken();
-    if (!token || !sheetInfo || !currentMember) {
-      throw new Error('กรุณาเข้าสู่ระบบสมาชิกและเชื่อมต่อ Google Sheets ให้เรียบร้อย');
-    }
-    const saved = await saveAssessmentToSheet(
-      token,
-      sheetInfo.spreadsheetId,
-      currentMember.member_id,
-      answers
-    );
-    setLogs((prev) => [...prev, saved]);
-    return saved;
-  };
-
-  const handleRefreshData = async () => {
-    const token = getAccessToken();
-    if (!token || !sheetInfo) return;
-    await syncSheetData(token, sheetInfo.spreadsheetId);
+    const res = await submitAssessmentApi(answers);
+    setLogs((prev) => [...prev, res.log]);
+    return res.log;
   };
 
   const navItems: Array<{ id: AppSection; label: string }> = [
@@ -275,7 +127,7 @@ export default function App() {
     { id: 'sheets', label: 'ฐานข้อมูล Sheet' },
   ];
 
-  const isLoggedIn = Boolean(hasGoogleToken && sheetInfo && currentMember);
+  const isLoggedIn = Boolean(currentMember);
 
   return (
     <div className="flex min-h-screen flex-col bg-gradient-to-br from-yellow-50/90 via-white to-red-50/55 text-slate-900">
@@ -318,7 +170,7 @@ export default function App() {
             </nav>
           )}
 
-          {/* Zone 3: Primary Action */}
+          {/* Zone 3: Primary Action (no Sign in with Google button) */}
           <div className="flex items-center gap-2 shrink-0">
             {isLoggedIn ? (
               <>
@@ -340,22 +192,10 @@ export default function App() {
                   {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
                 </button>
               </>
-            ) : !hasGoogleToken ? (
-              <div className="hidden sm:block">
-                <GoogleSignInButton
-                  onClick={handleGoogleSignIn}
-                  loading={isConnectingGoogle}
-                  label="Sign in with Google"
-                />
-              </div>
             ) : (
-              <button
-                type="button"
-                onClick={handleGoogleLogout}
-                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-              >
-                ออกจากระบบ Google
-              </button>
+              <span className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
+                เชื่อมต่ออัตโนมัติ
+              </span>
             )}
           </div>
         </div>
@@ -399,119 +239,49 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1">
-        {!isLoggedIn ? (
+        {!isLoggedIn || !currentMember ? (
           <AuthGatePanel
-            googleEmail={googleEmail}
-            hasGoogleToken={hasGoogleToken}
-            sheetInfo={sheetInfo}
-            isConnectingGoogle={isConnectingGoogle}
-            googleError={googleError}
-            onGoogleSignIn={handleGoogleSignIn}
-            onGoogleLogout={handleGoogleLogout}
-            onConnectCustomSheet={handleConnectCustomSheet}
-            onCreatePersonalSheet={handleCreatePersonalSheet}
+            spreadsheetId={spreadsheetId}
+            syncMode={syncMode}
             onMemberLogin={handleMemberLogin}
             onMemberRegister={handleMemberRegister}
           />
-        ) : activeSection === 'assess' && sheetInfo && currentMember ? (
+        ) : activeSection === 'assess' ? (
           <AssessmentView
             member={currentMember}
             sheetInfo={sheetInfo}
             onSubmitAssessment={handleSubmitAssessment}
             onNavigateHistory={() => setActiveSection('history')}
           />
-        ) : activeSection === 'history' && sheetInfo && currentMember ? (
+        ) : activeSection === 'history' ? (
           <HistoryView
             member={currentMember}
             logs={logs}
             loading={dataLoading}
             error={dataError}
             sheetInfo={sheetInfo}
-            onRefresh={handleRefreshData}
+            onRefresh={syncData}
             onStartAssessment={() => setActiveSection('assess')}
           />
-        ) : activeSection === 'dashboard' && sheetInfo ? (
+        ) : activeSection === 'dashboard' ? (
           <DashboardView
             logs={logs}
             members={members}
             loading={dataLoading}
             error={dataError}
             sheetInfo={sheetInfo}
-            onRefresh={handleRefreshData}
+            onRefresh={syncData}
             onStartAssessment={() => setActiveSection('assess')}
           />
-        ) : sheetInfo ? (
+        ) : (
           <SheetsInfoView
-            googleEmail={googleEmail}
             sheetInfo={sheetInfo}
             memberCount={members.length}
             logCount={logs.length}
-            onRefresh={handleRefreshData}
-            onConnectCustomSheet={handleConnectCustomSheet}
-            onGoogleLogout={handleGoogleLogout}
+            onRefresh={syncData}
           />
-        ) : null}
+        )}
       </main>
-
-      {/* Confirmation Dialog before creating/initializing tabs on target Google Sheet */}
-      {pendingSchemaSetup && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confirm-schema-setup-title"
-        >
-          <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
-            <h3 id="confirm-schema-setup-title" className="text-base font-semibold text-slate-900">
-              ยืนยันการเตรียมตารางฐานข้อมูลใน Google Sheet
-            </h3>
-            <p className="mt-2 text-sm leading-relaxed text-slate-600">
-              เชื่อมต่อไฟล์ <strong>{pendingSchemaSetup.info.title}</strong> (ID:{' '}
-              <span className="font-mono text-xs text-slate-900">
-                {pendingSchemaSetup.info.spreadsheetId}
-              </span>
-              ) สำเร็จแล้ว
-            </p>
-            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700 space-y-1.5">
-              {pendingSchemaSetup.missingTabs.length > 0 && (
-                <p>
-                  <span className="font-semibold text-slate-900">แท็บที่จะสร้างเพิ่ม:</span>{' '}
-                  <span className="font-mono">{pendingSchemaSetup.missingTabs.join(', ')}</span>
-                </p>
-              )}
-              {pendingSchemaSetup.emptyTabsNeedingSetup.length > 0 && (
-                <p>
-                  <span className="font-semibold text-slate-900">แท็บที่จะเพิ่มหัวตาราง:</span>{' '}
-                  <span className="font-mono">
-                    {pendingSchemaSetup.emptyTabsNeedingSetup.join(', ')}
-                  </span>
-                </p>
-              )}
-              <p className="text-slate-500">
-                ข้อมูลเดิมที่มีอยู่ในแท็บอื่นของไฟล์นี้จะไม่ถูกลบหรือแก้ไข
-              </p>
-            </div>
-            <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setPendingSchemaSetup(null)}
-                disabled={initializingSchema}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                ยกเลิก
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmSchemaSetup}
-                disabled={initializingSchema}
-                className="shinchan-cta rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-              >
-                {initializingSchema ? 'กำลังสร้างตาราง...' : 'ยืนยันและสร้างตาราง'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Required Academic Footer */}
       <footer className="border-t border-slate-200 bg-white">

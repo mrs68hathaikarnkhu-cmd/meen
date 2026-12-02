@@ -1,69 +1,88 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  Copy,
   Database,
   ExternalLink,
   RefreshCw,
 } from 'lucide-react';
-import { extractSpreadsheetId } from '../services/sheetsDb';
 import { SheetConnectionInfo } from '../types/health';
 
 interface SheetsInfoViewProps {
-  googleEmail: string | null;
   sheetInfo: SheetConnectionInfo;
   memberCount: number;
   logCount: number;
   onRefresh: () => Promise<void>;
-  onConnectCustomSheet: (spreadsheetId: string) => Promise<void>;
-  onGoogleLogout: () => Promise<void>;
 }
 
+const APPS_SCRIPT_CODE = `function doGet(e) {
+  var ss = SpreadsheetApp.openById('${'${SPREADSHEET_ID}'}');
+  ensureTabs(ss);
+  var members = readTabObjects(ss.getSheetByName('MEMBER'), ['member_id','username','password','full_name','gender','age','created_at']);
+  var logs = readTabObjects(ss.getSheetByName('ASSESSMENT_LOG'), ['log_id','member_id','criteria_id','q1_to_q6_detail','upper_gi_score','lower_gi_score','total_score','risk_status','assessed_at']);
+  return ContentService.createTextOutput(JSON.stringify({ members: members, logs: logs })).setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  var body = JSON.parse(e.postData.contents);
+  var ss = SpreadsheetApp.openById(body.spreadsheetId || '${'${SPREADSHEET_ID}'}');
+  ensureTabs(ss);
+  if (body.action === 'appendMember') {
+    var m = body.member;
+    ss.getSheetByName('MEMBER').appendRow([m.member_id, m.username, m.password, m.full_name, m.gender, m.age, m.created_at]);
+  } else if (body.action === 'appendAssessment') {
+    var l = body.log;
+    ss.getSheetByName('ASSESSMENT_LOG').appendRow([l.log_id, l.member_id, l.criteria_id, l.q1_to_q6_detail, l.upper_gi_score, l.lower_gi_score, l.total_score, l.risk_status, l.assessed_at]);
+  }
+  return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+}
+
+function ensureTabs(ss) {
+  if (!ss.getSheetByName('MEMBER')) {
+    ss.insertSheet('MEMBER').appendRow(['member_id','username','password','full_name','gender','age','created_at']);
+  }
+  if (!ss.getSheetByName('ASSESSMENT_LOG')) {
+    ss.insertSheet('ASSESSMENT_LOG').appendRow(['log_id','member_id','criteria_id','q1_to_q6_detail','upper_gi_score','lower_gi_score','total_score','risk_status','assessed_at']);
+  }
+}
+
+function readTabObjects(sheet, headers) {
+  var rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) return [];
+  return rows.slice(1).map(function(r) {
+    var obj = {};
+    headers.forEach(function(h, i) { obj[h] = r[i]; });
+    return obj;
+  });
+}`;
+
 export function SheetsInfoView({
-  googleEmail,
   sheetInfo,
   memberCount,
   logCount,
   onRefresh,
-  onConnectCustomSheet,
-  onGoogleLogout,
 }: SheetsInfoViewProps) {
-  const [customInput, setCustomInput] = useState('');
-  const [pendingId, setPendingId] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [statusSuccess, setStatusSuccess] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
-  const handleRequestConnect = (e: React.FormEvent) => {
-    e.preventDefault();
-    setStatusError(null);
-    setStatusSuccess(null);
-    const id = extractSpreadsheetId(customInput);
-    if (!id) {
-      setStatusError('ลิงก์หรือรหัส Google Sheet ไม่ถูกต้อง กรุณาตรวจสอบอีกครั้ง');
-      return;
-    }
-    setPendingId(id);
-  };
+  const scriptSnippet = APPS_SCRIPT_CODE.replace(
+    /\$\{SPREADSHEET_ID\}/g,
+    sheetInfo.spreadsheetId
+  );
 
-  const handleConfirmConnect = async () => {
-    if (!pendingId) return;
-    setSubmitting(true);
-    setStatusError(null);
+  const handleCopyCode = async () => {
     try {
-      await onConnectCustomSheet(pendingId);
-      setStatusSuccess('เปลี่ยนไฟล์ Google Sheet และตรวจสอบโครงสร้างฐานข้อมูลสำเร็จ');
-      setCustomInput('');
-      setPendingId(null);
-    } catch (err) {
-      setStatusError(
-        err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อ Google Sheet ที่ระบุได้'
-      );
-      setPendingId(null);
-    } finally {
-      setSubmitting(false);
+      await navigator.clipboard.writeText(scriptSnippet);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   };
+
+  const isExternalSyncActive =
+    sheetInfo.syncMode === 'service_account' || sheetInfo.syncMode === 'apps_script';
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
@@ -75,10 +94,10 @@ export function SheetsInfoView({
             </div>
             <div>
               <p className="text-xs text-slate-500">
-                บัญชี Google ที่เชื่อมต่อ: {googleEmail ?? '—'}
+                การเชื่อมต่ออัตโนมัติฝั่งเซิร์ฟเวอร์ (ไม่ต้อง Sign in with Google)
               </p>
               <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-                การเชื่อมต่อฐานข้อมูล Google Sheets
+                ฐานข้อมูล Google Sheets อัตโนมัติ
               </h1>
             </div>
           </div>
@@ -107,25 +126,92 @@ export function SheetsInfoView({
         {/* Active Sheet Summary */}
         <div className="mt-6 grid grid-cols-1 gap-4 rounded-lg border border-slate-200 bg-slate-50/50 p-5 sm:grid-cols-3">
           <div>
-            <p className="text-xs text-slate-500">ชื่อไฟล์ Google Sheet</p>
-            <p className="mt-1 text-sm font-semibold text-slate-900">{sheetInfo.title}</p>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
-              ID: {sheetInfo.spreadsheetId}
+            <p className="text-xs text-slate-500">Google Sheet ID ที่เชื่อมต่อ</p>
+            <p className="mt-1 font-mono text-xs font-semibold break-all text-slate-900">
+              {sheetInfo.spreadsheetId}
             </p>
           </div>
           <div>
-            <p className="text-xs text-slate-500">จำนวนสมาชิกในแท็บ MEMBER</p>
+            <p className="text-xs text-slate-500">จำนวนสมาชิก (MEMBER)</p>
             <p className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900">
               {memberCount} รายการ
             </p>
           </div>
           <div>
-            <p className="text-xs text-slate-500">ประวัติในแท็บ ASSESSMENT_LOG</p>
+            <p className="text-xs text-slate-500">ประวัติการประเมิน (ASSESSMENT_LOG)</p>
             <p className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900">
               {logCount} รายการ
             </p>
           </div>
         </div>
+
+        {/* Sync Status Banner */}
+        {isExternalSyncActive ? (
+          <div className="mt-5 flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            <div>
+              <p className="font-semibold">
+                ซิงค์ข้อมูลอัตโนมัติสู่ Google Sheet ทำงานอยู่ (
+                {sheetInfo.syncMode === 'service_account'
+                  ? 'Google Service Account'
+                  : 'Google Apps Script Web App'}
+                )
+              </p>
+              {sheetInfo.lastSyncError && (
+                <p className="mt-1 text-red-700">ข้อผิดพลาดล่าสุด: {sheetInfo.lastSyncError}</p>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="mt-5 rounded-lg border border-amber-200 bg-yellow-50/80 p-4 text-xs text-slate-800">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <div className="space-y-2">
+                <p className="font-semibold text-slate-900">
+                  ขณะนี้ระบบบันทึกข้อมูลสมาชิกและประวัติประเมินบนเซิร์ฟเวอร์อัตโนมัติแล้ว
+                </p>
+                <p className="leading-relaxed text-slate-700">
+                  หากต้องการให้เซิร์ฟเวอร์เขียนแถวข้อมูลเข้าไฟล์ Google Sheet{' '}
+                  <span className="font-mono">{sheetInfo.spreadsheetId}</span>{' '}
+                  โดยอัตโนมัติแบบไม่ต้องให้ผู้ใช้งานกด Sign in with Google:
+                  ให้นำโค้ด Apps Script ด้านล่างไปวางใน Google Sheet (เมนู{' '}
+                  <strong>ส่วนขยาย &gt; Apps Script</strong>) แล้ว Deploy เป็น Web App
+                  จากนั้นนำ URL มาใส่ใน <strong>Settings &rarr; Secrets</strong> ชื่อ{' '}
+                  <span className="font-mono font-semibold">GOOGLE_APPS_SCRIPT_URL</span>{' '}
+                  (หรือใส่ <span className="font-mono font-semibold">GOOGLE_SERVICE_ACCOUNT_JSON</span>)
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3">
+              <div className="flex items-center justify-between gap-2 pb-1.5">
+                <span className="font-mono text-[11px] font-semibold text-slate-700">
+                  Code.gs สำหรับ Google Apps Script
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-600" />
+                      <span>คัดลอกแล้ว</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>คัดลอกโค้ด</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="max-h-52 overflow-auto rounded-lg border border-slate-200 bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-slate-100">
+                {scriptSnippet}
+              </pre>
+            </div>
+          </div>
+        )}
 
         {/* Relational Schema Overview */}
         <div className="mt-8">
@@ -142,7 +228,7 @@ export function SheetsInfoView({
               <p className="mt-1 text-xs text-slate-600">
                 ตารางข้อมูลสมาชิก: <span className="font-mono">member_id (PK)</span>,{' '}
                 <span className="font-mono">username</span>,{' '}
-                <span className="font-mono">password (PBKDF2 Hash)</span>,{' '}
+                <span className="font-mono">password (scrypt Hash)</span>,{' '}
                 <span className="font-mono">full_name</span>,{' '}
                 <span className="font-mono">gender</span>,{' '}
                 <span className="font-mono">age</span>,{' '}
@@ -177,98 +263,7 @@ export function SheetsInfoView({
             </div>
           </div>
         </div>
-
-        {/* Switch Spreadsheet Form */}
-        <div className="mt-8 border-t border-slate-200 pt-6">
-          <h2 className="text-sm font-semibold text-slate-900">
-            เชื่อมต่อกับไฟล์ Google Sheet อื่น
-          </h2>
-          <p className="mt-1 text-xs text-slate-600">
-            หากต้องการเปลี่ยนไปใช้ Google Sheet เฉพาะที่สร้างไว้ล่วงหน้า สามารถวางลิงก์หรือรหัสไฟล์ได้ที่นี่
-          </p>
-
-          {statusError && (
-            <div className="mt-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
-              <span>{statusError}</span>
-            </div>
-          )}
-
-          {statusSuccess && (
-            <div className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-              <span>{statusSuccess}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleRequestConnect} className="mt-3 flex flex-col gap-2.5 sm:flex-row">
-            <input
-              type="text"
-              value={customInput}
-              onChange={(e) => setCustomInput(e.target.value)}
-              placeholder="วางลิงก์ https://docs.google.com/spreadsheets/d/... หรือ Spreadsheet ID"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-900 focus:border-red-600 focus:outline-none focus:ring-2 focus:ring-red-600/20"
-            />
-            <button
-              type="submit"
-              disabled={submitting}
-              className="min-h-[40px] rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              เชื่อมต่อไฟล์ใหม่
-            </button>
-          </form>
-
-          <div className="mt-6 flex justify-end border-t border-slate-100 pt-4">
-            <button
-              type="button"
-              onClick={onGoogleLogout}
-              className="text-xs font-medium text-red-700 hover:underline"
-            >
-              ตัดการเชื่อมต่อบัญชี Google Workspace
-            </button>
-          </div>
-        </div>
       </div>
-
-      {/* Confirmation Dialog before mutating an existing spreadsheet */}
-      {pendingId && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confirm-change-sheet"
-        >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg">
-            <h3 id="confirm-change-sheet" className="text-base font-semibold text-slate-900">
-              ยืนยันการเชื่อมต่อและปรับโครงสร้าง Google Sheet
-            </h3>
-            <p className="mt-2 text-sm leading-relaxed text-slate-600">
-              ระบบจะตรวจสอบไฟล์รหัส{' '}
-              <span className="font-mono text-xs text-slate-900">{pendingId}</span>{' '}
-              และเพิ่มแท็บที่ยังขาด (MEMBER, ASSESSMENT_LOG, QUESTIONS, RESULT_CRITERIA)
-              ลงในไฟล์นี้ ต้องการดำเนินการต่อหรือไม่?
-            </p>
-            <div className="mt-6 flex items-center justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setPendingId(null)}
-                disabled={submitting}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                ยกเลิก
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmConnect}
-                disabled={submitting}
-                className="shinchan-cta rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-              >
-                {submitting ? 'กำลังเชื่อมต่อ...' : 'ยืนยันการเชื่อมต่อ'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

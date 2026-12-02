@@ -3,7 +3,7 @@ export type GenderCode = 'M' | 'F' | 'O';
 export interface MemberRecord {
   member_id: string;
   username: string;
-  password: string; // PBKDF2 salted hash stored in Google Sheets
+  password: string;
   full_name: string;
   gender: GenderCode;
   age: number;
@@ -45,7 +45,7 @@ export interface AssessmentLogRecord {
   log_id: string;
   member_id: string;
   criteria_id: number;
-  q1_to_q6_detail: string; // comma-separated e.g. "1,0,2,0,1,0"
+  q1_to_q6_detail: string;
   upper_gi_score: number;
   lower_gi_score: number;
   total_score: number;
@@ -58,7 +58,8 @@ export interface SheetConnectionInfo {
   title: string;
   url: string;
   tabs: string[];
-  isNewlyCreated?: boolean;
+  syncMode?: 'service_account' | 'apps_script' | 'local_store';
+  lastSyncError?: string | null;
 }
 
 export type AppSection = 'assess' | 'history' | 'dashboard' | 'sheets';
