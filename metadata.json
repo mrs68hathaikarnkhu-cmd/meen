@@ -1,0 +1,6 @@
+{
+  "name": "แบบประเมินสุขภาพระบบย่อยอาหาร",
+  "description": "เว็บแอปประเมินสุขภาพระบบย่อยอาหาร 6 ข้อ คำนวณคะแนนและแปรผลอัตโนมัติ พร้อมบันทึกข้อมูลสมาชิกและประวัติการประเมินลง Google Sheets และ Dashboard สถิติภาพรวม",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
